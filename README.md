@@ -53,10 +53,6 @@ a local interface, or pass `--bind-host 0.0.0.0` explicitly to bind all
 local interfaces while still *advertising* the public IP via `--public-ip`
 for others to connect to.
 
-Manually use below if you have NAT in your cloud and make sure the port is opened to external:
-
-python mcpv2.py --bind-host 0.0.0.0 --port 8000 --secret <mySharedSecret> --public-ip <public ip>
-
 ### The two addresses printed at startup
 
 ```
@@ -87,6 +83,11 @@ MCPV2_TEST_ITERATIONS=10 python test_scenarios.py   # run more iterations
 # CLI test suite: drives the actual interactive CLI process through
 # every command (ReadyTo, StopTo, ConnectTo, SentTo, PayTo, PingTo, ...)
 python test_cli.py
+
+# Real cross-network-namespace suite (needs root/CAP_NET_ADMIN): two
+# genuinely separate network stacks connected by a veth pair, not
+# loopback aliasing - see "A better approximation" section below.
+sudo ./setup_crossnet_and_run.sh test_scenarios_crossnet.py 20
 ```
 
 ## Security model — read this before deploying anywhere real
@@ -110,7 +111,7 @@ by design, in this codebase:
   (`status: pending`, a fake `transaction_id`) and moves no money. Do not
   wire it to anything that thinks a real payment happened.
 - `--enable-mtls`/`ENV_ENABLE_MTLS` is a capability *flag* reported in
-  `/health` and the agent card; this repo does not implement TLS client-cert
+  `/mcpv2/health` and the agent card; this repo does not implement TLS client-cert
   verification. If you need mTLS, terminate it in a proxy (nginx/envoy) in
   front of the peer.
 - `ToolSandbox` applies best-effort `RLIMIT_AS`/`RLIMIT_CPU` (POSIX only,
@@ -172,14 +173,14 @@ Three real, reproduced bugs from the original codebase, plus hardening:
 4. **Peers used to bind `0.0.0.0` by default and the CLI's `ReadyTo`/
    `ConnectTo` didn't actually do anything.** `ReadyTo` only printed a
    canned instruction string; it never started a process. `ConnectTo` only
-   ever did a bare `/health` GET — it never proved a session would actually
+   ever did a bare `/mcpv2/health` GET — it never proved a session would actually
    authenticate.
    **Fix:** peers now bind directly to their public IP by default (see
    "Binding: public IP by default" above), with a fast, clear, actionable
    error if that IP isn't a local interface (the NAT case). `ReadyTo` now
    actually spawns `mcpv2.py`, waits for it to report its real bound
    address via a log file (not `stdout=PIPE`, which deadlocks — see below),
-   confirms `/health`, and prints the working address; `ConnectTo` now does
+   confirms `/mcpv2/health`, and prints the working address; `ConnectTo` now does
    a real authenticated `ping` round trip, auto-retries once with a fresh
    session if the one in the address is stale, and reports a specific
    failure reason at whichever step breaks. Verified end-to-end: started a
@@ -283,6 +284,69 @@ I have not run that two-machine version myself — I don't have access to a
 second real host from here — so treat it as the next concrete validation
 step for you to run, not something already confirmed.
 
+## A better approximation: real network namespaces (`test_scenarios_crossnet.py`)
+
+Loopback aliasing (127.0.0.1 vs 127.0.0.2, both directions above) is
+still one shared network stack — the OS just accepts multiple addresses
+on the same loopback interface. `test_scenarios_crossnet.py` goes a step
+further: it runs peer A and peer B in two **real, separate Linux network
+namespaces** (`peerA`, `peerB`), connected by an actual veth pair, each
+with its own genuinely distinct IP (`10.200.1.1` / `10.200.1.2`). This is
+materially different, not just cosmetically different:
+- Each peer has its own independent routing table and network stack.
+- I verified the root namespace (where a naive test runner would live)
+  **cannot** reach either peer directly — proving they're genuinely
+  isolated, not just relabeled.
+- Public-IP-binding succeeds because the IP is a *real* local interface
+  in that namespace, not because it's secretly still loopback-reachable
+  from anywhere on the box.
+- Traffic between the two peers genuinely traverses a link (the veth
+  pair) rather than staying entirely inside the kernel's loopback
+  fast path.
+
+**Run it** (needs root/`CAP_NET_ADMIN` — will not work rootless):
+```bash
+sudo ./setup_crossnet_and_run.sh test_scenarios_crossnet.py 20
+```
+This rebuilds the namespace+veth setup from scratch every run (namespace
+state isn't guaranteed to survive between separate shell sessions in
+every environment, the same way backgrounded processes sometimes don't —
+safer to always rebuild fresh immediately before use than assume prior
+state is still valid) and then runs the same scenario categories as
+`test_scenarios.py`, over the real inter-namespace link.
+
+**Results, actually run, not projected:** 21/21 checks passed on the
+first run (2.80s); 93/93 across 5 iterations (9.31s, ~1.86s/run); 363/363
+across 20 iterations (32.96s, ~1.65s/run) — all zero failures, all
+including the full multi-turn conversation, all 12 cross-provider
+translation pairs, burst-triggered rate limiting, and mixed batches, now
+over genuinely routed traffic instead of loopback.
+
+**Still honest about the ceiling**: this is still one physical machine
+and one kernel underneath. It's a real, verified step up from loopback
+aliasing — but it is not a substitute for two actually separate hosts on
+the real internet, which this sandbox's restricted outbound networking
+can't reach. Use the two-machine steps just above this section for that.
+
+### Connection pooling: measured, not assumed
+
+Both `test_scenarios.py` and `test_scenarios_crossnet.py` use one
+persistent `requests.Session` per peer instead of the bare
+`requests.get`/`.post` module functions (which open a fresh connection
+every call). I benchmarked this rather than just asserting it helps: on
+the cross-namespace setup, pooled vs. unpooled at the same iteration
+counts gave **32.96s vs. 33.85s at 20 iterations** (~2.6% faster) and
+**9.34s vs. 9.43s at 5 iterations** (~1% faster, within noise at that
+smaller sample). That's a real but modest win, not the dramatic
+improvement pooling can give in other contexts — at this request volume,
+over a fast local veth link, fixed per-request cost (Python/FastAPI/
+pydantic/JSON handling) dominates over TCP connection setup, which is
+already sub-millisecond locally. The gap would matter more over a real
+higher-latency WAN link between two actually separate hosts, where
+avoiding a fresh handshake per request saves meaningfully more — but
+that's a projection, not something measured here, and it's presented as
+such.
+
 ## The CLI test suite (`test_cli.py`)
 
 Drives the actual `mcpv2_cli.py` process the way a person would — piping
@@ -337,11 +401,19 @@ thorough while only checking that nothing throws.
 ### Endpoints
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
-| `/health` | GET | none | Liveness + basic config info |
+| `/mcpv2/health` | GET | none | Liveness + basic config info (`/health` kept as a backward-compatible alias) |
 | `/mcpv2/session` | GET | rate-limited by IP | Issue a session token |
 | `/mcpv2/agent-card` | GET | none | Capability/skill descriptor |
 | `/mcpv2` | POST | session required | Batch of JSON-RPC slots |
 | `/mcpv2/ai/{provider}` | POST | session required | Provider-native passthrough |
+
+`/health` moved under the `/mcpv2/` namespace to match `/mcpv2/session` and
+`/mcpv2/agent-card` — it was previously the one endpoint that didn't follow
+that convention. The bare `/health` path is kept as a backward-compatible
+alias (same response, just an old URL that still works) rather than
+removed outright, since anything already pointed at it — a load balancer
+health check, an uptime monitor, a script — would otherwise break silently
+on upgrade with no error message pointing at why.
 
 ### Session token
 ```

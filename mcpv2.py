@@ -958,7 +958,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="MCPv2 Peer", version="2.1.0", lifespan=lifespan)
 
-@app.get("/health")
+@app.get("/mcpv2/health")
 async def health():
     return {
         "status": "healthy",
@@ -973,6 +973,17 @@ async def health():
         "mtls_enabled": ENV_ENABLE_MTLS,
         "uptime": time.time() - app.state.start_time if hasattr(app.state, "start_time") else 0
     }
+
+@app.get("/health")
+async def health_legacy_alias():
+    """Backward-compatible alias for /mcpv2/health. The canonical path now
+    lives under the /mcpv2/ namespace alongside /mcpv2/session and
+    /mcpv2/agent-card, rather than being the one endpoint that didn't
+    follow that convention. Kept as an alias (not removed) since anything
+    already monitoring the old bare /health path - load balancer health
+    checks, uptime monitors, existing scripts - would otherwise break
+    silently on upgrade."""
+    return await health()
 
 @app.get("/mcpv2/session")
 async def create_session(request: Request):
@@ -993,7 +1004,7 @@ async def get_agent_card():
         skills=registry.list(),
         endpoints={
             "mcpv2": "/mcpv2", "session": "/mcpv2/session",
-            "health": "/health", "agent_card": "/mcpv2/agent-card"
+            "health": "/mcpv2/health", "agent_card": "/mcpv2/agent-card"
         },
         security={
             "auth_type": "hmac_shared_secret",

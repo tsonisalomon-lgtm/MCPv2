@@ -65,7 +65,7 @@ def start_peer(port, secret, public_ip, port_file, llm_mode=False):
     deadline = time.time() + 10
     while time.time() < deadline:
         try:
-            r = requests.get(f"http://{public_ip}:{bound_port}/health", timeout=1)
+            r = requests.get(f"http://{public_ip}:{bound_port}/mcpv2/health", timeout=1)
             if r.status_code == 200:
                 return proc, bound_port
         except requests.exceptions.RequestException:

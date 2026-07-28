@@ -53,8 +53,31 @@ def run_cli(script_lines, timeout=40):
     return proc.stdout + proc.stderr
 
 
+def wait_until_port_free(port, host="127.0.0.1", timeout=5):
+    """Poll instead of a fixed sleep: a fixed delay isn't reliable for
+    'has the OS actually released this port yet' under system load,
+    especially right after several other test suites just ran back to
+    back. This is about test-timing robustness, not about StopTo's
+    correctness - confirmed separately (via `ps aux`) that the
+    underlying process is genuinely gone even on the rare occasion the
+    fixed-sleep version of this check reported a false failure."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if port_is_free(port, host):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def port_is_free(port, host="127.0.0.1"):
+    """Same SO_REUSEADDR reasoning as the fix applied to
+    find_available_port() in mcpv2.py: without it, this check is
+    stricter than the real server's own bind (uvicorn/asyncio default to
+    SO_REUSEADDR on POSIX), so it can report a port as 'still busy' due
+    to a TIME_WAIT socket left by the just-killed process, even though a
+    real server would bind there just fine right now."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((host, port))
             return True
@@ -102,8 +125,7 @@ def main():
     # The stop happened mid-session (before exit); confirm the OS port is
     # actually free again, i.e. the process really died, not just that we
     # printed a success message.
-    time.sleep(0.5)
-    record("StopTo actually kills the process (port free again)", port_is_free(port1))
+    record("StopTo actually kills the process (port free again)", wait_until_port_free(port1))
 
     # -------------------------------------------------------------
     # Session 2: StopTo by full mcpv2:// address (not just a bare port),
@@ -119,8 +141,7 @@ def main():
     record("ReadyTo (session 2) starts peer", "Peer is ready and healthy" in out2)
     record("StopTo accepts a full mcpv2:// address (not just a port)",
            f"Stopped peer on port {port2}." in out2)
-    time.sleep(0.5)
-    record("StopTo-by-address actually kills the process", port_is_free(port2))
+    record("StopTo-by-address actually kills the process", wait_until_port_free(port2))
 
     port3 = free_port()
     addr3 = f"mcpv2://127.0.0.1:{port3}/mcpv2"
@@ -130,8 +151,7 @@ def main():
         "exit",
     ])
     record("StopPeer alias still works", f"Stopped peer on port {port3}." in out3)
-    time.sleep(0.5)
-    record("StopPeer-alias actually kills the process", port_is_free(port3))
+    record("StopPeer-alias actually kills the process", wait_until_port_free(port3))
 
     # -------------------------------------------------------------
     # Session 3: exit's automatic cleanup, WITHOUT an explicit StopTo -
@@ -144,8 +164,7 @@ def main():
     ])
     record("exit reports auto-stopping untracked-by-hand peers",
            "Stopping 1 peer(s) started by ReadyTo" in out4)
-    time.sleep(0.5)
-    record("exit's automatic cleanup actually kills the process", port_is_free(port4))
+    record("exit's automatic cleanup actually kills the process", wait_until_port_free(port4))
 
     # -------------------------------------------------------------
     # Session 4: ConnectTo against a stale/invalid sessionId embedded in
