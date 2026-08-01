@@ -115,6 +115,8 @@ def main():
     record("PingTo returns latency + echo", "Ping latency" in out and "'echo': 'ping'" in out)
     record("ConnectTo succeeds with real auth round trip",
            "ConnectTo SUCCESS" in out and "Skills:" in out and "ping" in out)
+    record("ConnectTo shows real-LLM status (no key configured in this test peer)",
+           "Real LLM: no (ask() will use the deterministic stub)" in out)
     record("SentTo prompt gets an ask response", "Generic response to: hello from the cli test" in out)
     record("SentTo file uploads successfully",
            "Upload response" in out and "'status': 'success'" in out and "_cli_test_upload.md" in out)

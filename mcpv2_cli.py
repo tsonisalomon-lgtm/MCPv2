@@ -445,7 +445,18 @@ def cmd_connect_to(addr: str):
     print(f"ConnectTo SUCCESS: {parsed['host']}:{parsed['port']} is reachable and "
           f"authenticated (sessionId {'fetched fresh' if used_fresh else 'from address'}).")
 
-    # Bonus: show what the peer can do, since we're already connected.
+    # Bonus: show what the peer can do, since we're already connected -
+    # including whether `ask` will hit a real LLM or the deterministic
+    # stub, which is exactly the kind of thing worth knowing before you
+    # start relying on it for anything.
+    try:
+        health = requests.get(f"{base}/mcpv2/health", timeout=5).json()
+        if health.get("real_llm_enabled"):
+            print(f"  Real LLM: yes (provider: {health.get('llm_provider')})")
+        else:
+            print(f"  Real LLM: no (ask() will use the deterministic stub)")
+    except requests.exceptions.RequestException:
+        pass
     try:
         card = requests.get(f"{base}/mcpv2/agent-card", timeout=5).json()
         skill_names = [s["name"] for s in card.get("skills", [])]

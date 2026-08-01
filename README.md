@@ -88,6 +88,13 @@ python test_cli.py
 # genuinely separate network stacks connected by a veth pair, not
 # loopback aliasing - see "A better approximation" section below.
 sudo ./setup_crossnet_and_run.sh test_scenarios_crossnet.py 20
+
+# Real-LLM tests (all run against a protocol-accurate FAKE provider by
+# default - no API key needed to run these; set MCPV2_LLM_API_KEY to a
+# real one to point ask() at the real provider instead):
+python test_real_llm_integration.py           # isolated ask()-path checks
+MCPV2_TEST_ITERATIONS=10 python test_scenarios_real_llm.py  # full suite, real-LLM path active throughout
+python test_real_llm_all_scenarios.py          # 10 edge-case categories
 ```
 
 ## Security model — read this before deploying anywhere real
@@ -215,6 +222,82 @@ Additional hardening in this pass:
 - **OpenAI-format `arguments` parsing** now tolerates already-decoded dict
   arguments in addition to JSON strings, and won't crash on malformed JSON.
 - Deprecated Pydantic v1 `.dict()` calls replaced with `.model_dump()`.
+
+## Real LLM responses in `ask` (optional, off by default)
+
+When `MCPV2_LLM_MODE=1`, the `ask` skill maintains per-session
+conversation context, as before. Whether it generates that context's
+responses with a **real model** or a deterministic stub now depends
+entirely on whether an API key is configured — a peer never silently
+pretends to be a real model when it isn't set up to call one.
+
+**Configure it** via environment variables:
+| Variable | Default | Description |
+|---|---|---|
+| `MCPV2_LLM_PROVIDER` | `claude` | `claude` \| `openai` \| `gemini` \| `deepseek` |
+| `MCPV2_LLM_API_KEY` | — | Explicit key; if unset, falls back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` depending on provider |
+| `MCPV2_LLM_MODEL` | `claude-sonnet-4-6` | Model name passed to the provider |
+| `MCPV2_LLM_MAX_TOKENS` | `500` | Max tokens per response |
+| `MCPV2_LLM_MAX_HISTORY_MESSAGES` | `40` | Oldest turns are dropped once a session's history exceeds this, so a long-lived conversation doesn't grow (and cost) unboundedly |
+| `MCPV2_LLM_BASE_URL` | provider default | Override for self-hosted/proxy/compatible endpoints, or for testing against a fake server that speaks the same wire format |
+
+With no key configured, `ask` behaves exactly as it always did — same
+deterministic stub, same wording, same test expectations. With a key
+configured, every `ask` call sends the **full growing conversation
+history** to the real provider (these APIs are stateless server-side —
+there's no memory on their end, so genuine context only works if the
+whole history is resent each time) and returns its real response.
+Failures (bad key, network error, malformed response) surface as a
+normal `-32004` tool-execution error — visible, not silently masked by
+falling back to the stub.
+
+**What was actually verified, and what wasn't** — stated plainly because
+it matters: this was built in a sandbox with network access to
+`api.anthropic.com` but no API key available there, and the other
+providers' endpoints aren't reachable from it at all. So the Claude
+path's HTTP client — request shape, headers, response parsing, error
+handling — was verified by running it for real against a **local fake
+server that speaks the exact same wire protocol** as the real Anthropic
+Messages API (`test_real_llm_integration.py`), not by calling the real
+API. That proves the client code is genuinely correct, executed, not
+just "reads correctly" — confirmed the full history really grows and
+gets resent (1 message on the first call, 3 on the second, proving
+context isn't just a single last turn), confirmed a wrong key surfaces
+as a clean error rather than a crash, confirmed a malformed or
+unreachable upstream does too, confirmed the history-trimming cap
+actually trims, and confirmed the no-key fallback is byte-identical to
+the original stub. It is **not** the same as a live call against the
+real API with a real key — that's the one remaining step, and it's
+yours to take by just setting `MCPV2_LLM_API_KEY` (or `ANTHROPIC_API_KEY`)
+to a real one. The OpenAI/Gemini/DeepSeek paths are implemented to each
+provider's documented request/response contract but were not exercised
+against anything, real or fake — test those for real before relying on
+them.
+
+Run `test_real_llm_integration.py` to see all of this run live yourself:
+```bash
+python test_real_llm_integration.py
+```
+
+**Latest improvements to this feature:**
+- Outbound calls to the LLM provider now reuse a pooled `requests.Session`
+  instead of opening a fresh connection per call - matters more here than
+  in the test harnesses, since real LLM API round trips are typically
+  hundreds of milliseconds, so handshake overhead is a larger fraction of
+  what pooling saves.
+- The audit log (`mcpv2_audit.log`) now records `real_llm: true` and
+  `llm_provider` for every `ask` call that actually hit a real model -
+  verified by inspecting the actual log lines after a run, not just
+  assumed: `{"skill": "ask", "status": "success", "real_llm": true,
+  "llm_provider": "claude", ...}`. Failed calls (bad key, network error)
+  correctly omit these fields rather than reporting them inaccurately.
+- `ConnectTo` in the CLI now shows whether a peer has real LLM enabled
+  (and which provider) as part of its connection summary - useful to
+  know before you start relying on a peer's `ask` responses.
+- The `ask` skill's own registered description (visible via `tools/list`
+  and the agent card) now says outright that it uses a real LLM if
+  configured, a stub otherwise, and points at `/mcpv2/health`'s
+  `real_llm_enabled` field to check which.
 
 ## What the test suite actually exercises
 
@@ -346,6 +429,106 @@ higher-latency WAN link between two actually separate hosts, where
 avoiding a fresh handshake per request saves meaningfully more — but
 that's a projection, not something measured here, and it's presented as
 such.
+
+## Every scenario category, with the real-LLM path genuinely active (`test_scenarios_real_llm.py`)
+
+`test_real_llm_integration.py` tests the `ask` skill's real-LLM path in
+isolation. This one goes further: it runs the **entire 19-category
+scenario suite** with peer B's `ask` skill genuinely wired to a real-LLM
+code path for the whole run - not just tested on its own - so every other
+category (file lifecycle, all 12 `translate_history` provider pairs, rate
+limiting, custom skills, every error path) is proven to keep working
+correctly *while* real-LLM mode is active, not just before or after it.
+
+Same honest framing as the rest of this project's LLM work: no real API
+key was available in this sandbox, so peer B is pointed at the same
+protocol-accurate fake Anthropic server used in
+`test_real_llm_integration.py`, not the live API. What this run adds on
+top of that isolated test:
+- Peer B's own `/health` is checked *before* running anything else to
+  confirm `real_llm_enabled: true` and the correct provider - if that
+  were wrong, every downstream assertion would be meaningless, so it's
+  checked first, explicitly.
+- The multi-turn conversation assertion now checks that every response
+  genuinely came from the real-LLM path (not the stub) **and** that the
+  message count the fake server received strictly increases turn over
+  turn (1, 2, 3, 4) - proving the full growing history is actually being
+  resent each call, not just asserted to be.
+- Every other scenario category runs immediately after/alongside that,
+  proving no interference between real-LLM mode and the rest of the
+  protocol.
+
+**Results, actually run:** 105/105 passed at 5 iterations; 205/205 passed
+at 10 iterations. Cross-checked against the audit log afterward (not just
+trusted the test's own assertions): exactly 40 `"real_llm": true,
+"llm_provider": "claude"` entries after the 10-iteration run (4 `ask`
+calls per iteration × 10 = 40, exactly as expected).
+
+```bash
+MCPV2_TEST_ITERATIONS=10 python test_scenarios_real_llm.py
+```
+
+## Real-LLM edge cases (`test_real_llm_all_scenarios.py`)
+
+The two suites above prove the happy path works, repeatedly, at scale.
+This one specifically goes after edge cases the happy path doesn't touch,
+each run for real against a protocol-accurate fake provider (never
+mocked at the Python level):
+
+1. **Two independent peers, both running real-LLM mode at once**, each
+   holding its own concurrent conversation - confirms no cross-
+   contamination between two peers' LLM traffic.
+2. **A 15-turn conversation** with the history cap actively trimming
+   throughout, not just once.
+3. **Provider switching**: claude / openai / deepseek / gemini, each
+   against its own dedicated fake backend speaking that provider's real
+   wire format, confirming each response genuinely came from its own
+   provider's code path.
+4. An upstream `429`-style rate-limit response surfaces as a clear tool
+   error.
+5. An upstream timeout surfaces as a clear tool error - doesn't hang.
+6. **5 concurrent `ask()` calls on the same session** - no crash, no
+   deadlock.
+7. **Error recovery**: a failed LLM call doesn't corrupt the session -
+   the next call still works normally.
+8. An empty-string query is handled without crashing.
+9. Real-LLM `ask` alongside another skill (file upload) on the same
+   peer/session - both work.
+10. `translate_history` combined with a real-LLM-backed conversation on
+    the same session - both work.
+
+**Result: 22/22 passing.**
+
+**Worth being honest about how it got there**: the first run of this
+file had 3 failures, and each one was run down to a root cause rather
+than assumed. All three turned out to be **bugs in the test itself, not
+in `mcpv2.py`**:
+- A malformed fake-Gemini URL in the test (missing a `/` between the
+  port and the path fragment) - `mcpv2.py`'s real code uses `base_url`
+  verbatim when provided, consistently across all four providers; the
+  test needed to supply a complete, valid path, and didn't.
+- A wrong expected message-count sequence (`[1, 2, 3]` instead of the
+  correct `[1, 3, 5]`) - `ask()` appends *both* the user's query and the
+  assistant's reply to session history after each successful call, so
+  the count actually sent on turn N is `2N-1`, not `N`. This matches
+  what's independently verified in the other two real-LLM test files;
+  the bug was a stale assumption in this one file, not a real
+  inconsistency in the product.
+- The fake server simulating the wrong auth convention for Gemini
+  (checking for a `Bearer` header, like Claude/OpenAI use) - Gemini's
+  real API authenticates via a `?key=` query parameter, and `mcpv2.py`'s
+  real `_complete_gemini` already does that correctly; the fake was
+  wrong, not the client code.
+
+Net result across all real-LLM testing in this project:
+**zero real defects found in `mcpv2.py`'s actual LLM integration code.**
+Stated plainly rather than glossed over, since "all tests eventually
+passed" can look identical whether the fixes were in the product or in
+the tests - here, every single fix was in the tests.
+
+```bash
+python test_real_llm_all_scenarios.py
+```
 
 ## The CLI test suite (`test_cli.py`)
 

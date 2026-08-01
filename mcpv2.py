@@ -67,6 +67,42 @@ ENV_MEMORY_LIMIT_MB = int(os.getenv("MCPV2_MEMORY_LIMIT_MB", "256"))
 ENV_FILE_STORE = os.path.abspath(os.getenv("MCPV2_FILE_STORE", "./mcpv2_files"))
 ENV_ENABLE_MTLS = os.getenv("MCPV2_ENABLE_MTLS", "0") == "1"
 
+# ---------- Real LLM backend config ----------
+# When MCPV2_LLM_MODE=1, the `ask` skill maintains per-session context
+# (as before). Whether it uses a REAL model to generate that context's
+# responses, vs. a deterministic stub, depends entirely on whether an API
+# key is configured here - never silently pretend to be a real model
+# when one isn't actually configured.
+ENV_LLM_PROVIDER = os.getenv("MCPV2_LLM_PROVIDER", "claude")
+ENV_LLM_MODEL = os.getenv("MCPV2_LLM_MODEL", "claude-sonnet-4-6")
+ENV_LLM_MAX_TOKENS = int(os.getenv("MCPV2_LLM_MAX_TOKENS", "500"))
+ENV_LLM_API_TIMEOUT = int(os.getenv("MCPV2_LLM_API_TIMEOUT", "30"))
+ENV_LLM_MAX_HISTORY_MESSAGES = int(os.getenv("MCPV2_LLM_MAX_HISTORY_MESSAGES", "40"))
+# Optional override of the API base URL (self-hosted/proxy/compatible
+# endpoints, or - as used in this project's own test suite - a local
+# fake server that speaks the same wire format, for testing the HTTP
+# client logic itself without needing a real key or real network access).
+ENV_LLM_BASE_URL = os.getenv("MCPV2_LLM_BASE_URL")
+
+
+def _resolve_llm_api_key(provider: str) -> Optional[str]:
+    """MCPV2_LLM_API_KEY always wins if set; otherwise falls back to the
+    provider's own conventional env var name, so this plays nicely with
+    however a deployment already manages that provider's credentials."""
+    explicit = os.getenv("MCPV2_LLM_API_KEY")
+    if explicit:
+        return explicit
+    provider_env_names = {
+        "claude": "ANTHROPIC_API_KEY",
+        "openai": "OPENAI_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "deepseek": "DEEPSEEK_API_KEY",
+    }
+    return os.getenv(provider_env_names.get(provider, ""))
+
+
+ENV_LLM_API_KEY = _resolve_llm_api_key(ENV_LLM_PROVIDER)
+
 logging.basicConfig(level=getattr(logging, ENV_LOG_LEVEL, logging.INFO),
                     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("mcpv2")
@@ -585,6 +621,152 @@ class AuditLogger:
 
 audit_logger = AuditLogger()
 
+# ---------- Real LLM Backend ----------
+class LLMBackendError(Exception):
+    """Raised for any failure calling a real LLM provider - network,
+    auth, or malformed response. Callers turn this into a normal
+    tool_execution_error rather than letting it crash the request."""
+    pass
+
+class RealLLMBackend:
+    """
+    Calls a real LLM provider's chat/completion API, sending the FULL
+    conversation history every call (these APIs are stateless - see each
+    provider's own docs; there is no server-side memory on their end,
+    so genuine multi-turn context only works if we resend everything).
+
+    Only instantiated/used when an API key is actually configured (see
+    ENV_LLM_API_KEY) - ask() falls back to a clearly-labeled deterministic
+    stub otherwise. This class never pretends a call succeeded when it
+    didn't; any failure raises LLMBackendError with enough detail to
+    debug, rather than silently returning something plausible-looking.
+
+    HONEST NOTE ON WHAT WAS ACTUALLY TESTED: this was built in a sandbox
+    whose outbound network allowlist includes api.anthropic.com but no
+    API key was available there, and none of the other providers'
+    endpoints were reachable at all. The Claude path's HTTP client logic
+    (request shape, headers, response parsing) was verified against a
+    local fake server that replies with the exact same wire format as
+    the real Anthropic Messages API (see test_real_llm_integration.py) -
+    that proves the client code is genuinely correct, not just "looks
+    right", but it is not the same as a live call against the real
+    api.anthropic.com with a real key. The OpenAI/Gemini/DeepSeek paths
+    are implemented to each provider's documented contract but were not
+    exercised against anything, real or fake, in that environment -
+    test them for real before relying on them.
+    """
+    def __init__(self, provider: str, api_key: str, model: str,
+                 max_tokens: int, timeout: int, base_url: Optional[str] = None):
+        self.provider = provider
+        self.api_key = api_key
+        self.model = model
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+        self.base_url = base_url
+        # Pooled/keep-alive session for outbound calls to the provider -
+        # a busy peer may make many `ask` calls in a row, and reusing one
+        # connection avoids a fresh TCP (+TLS, since these are all https)
+        # handshake per call. The same reasoning already applied to the
+        # test harnesses' HTTP clients; it matters even more here since
+        # LLM API round trips are typically hundreds of ms, so handshake
+        # overhead is a larger fraction of total latency saved.
+        self._session = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=4)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
+
+    def complete(self, history: List[Dict[str, str]]) -> str:
+        if self.provider == "claude":
+            return self._complete_claude(history)
+        elif self.provider in ("openai", "deepseek"):
+            return self._complete_openai_compatible(history)
+        elif self.provider == "gemini":
+            return self._complete_gemini(history)
+        raise LLMBackendError(f"Unknown LLM provider: {self.provider}")
+
+    def _complete_claude(self, history: List[Dict[str, str]]) -> str:
+        url = self.base_url or "https://api.anthropic.com/v1/messages"
+        messages = [{"role": m["role"], "content": m["content"]} for m in history]
+        try:
+            resp = self._session.post(
+                url,
+                headers={
+                    "x-api-key": self.api_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={"model": self.model, "max_tokens": self.max_tokens, "messages": messages},
+                timeout=self.timeout,
+            )
+        except requests.exceptions.RequestException as e:
+            raise LLMBackendError(f"Network error calling Claude API: {e}")
+        if resp.status_code != 200:
+            raise LLMBackendError(f"Claude API returned HTTP {resp.status_code}: {resp.text[:300]}")
+        try:
+            data = resp.json()
+            text_parts = [b["text"] for b in data.get("content", []) if b.get("type") == "text"]
+        except (ValueError, KeyError) as e:
+            raise LLMBackendError(f"Malformed Claude API response: {e}")
+        if not text_parts:
+            raise LLMBackendError(f"Claude API response had no text content: {resp.text[:300]}")
+        return "\n".join(text_parts)
+
+    def _complete_openai_compatible(self, history: List[Dict[str, str]]) -> str:
+        # OpenAI and DeepSeek (OpenAI-compatible) share this request/response shape.
+        default_url = ("https://api.openai.com/v1/chat/completions" if self.provider == "openai"
+                        else "https://api.deepseek.com/chat/completions")
+        url = self.base_url or default_url
+        messages = [{"role": m["role"], "content": m["content"]} for m in history]
+        try:
+            resp = self._session.post(
+                url,
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                json={"model": self.model, "max_tokens": self.max_tokens, "messages": messages},
+                timeout=self.timeout,
+            )
+        except requests.exceptions.RequestException as e:
+            raise LLMBackendError(f"Network error calling {self.provider} API: {e}")
+        if resp.status_code != 200:
+            raise LLMBackendError(f"{self.provider} API returned HTTP {resp.status_code}: {resp.text[:300]}")
+        try:
+            data = resp.json()
+            return data["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError) as e:
+            raise LLMBackendError(f"Malformed {self.provider} API response: {e}")
+
+    def _complete_gemini(self, history: List[Dict[str, str]]) -> str:
+        default_url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        url = (self.base_url or default_url) + f"?key={self.api_key}"
+        contents = [{"role": "user" if m["role"] == "user" else "model",
+                     "parts": [{"text": m["content"]}]} for m in history]
+        try:
+            resp = self._session.post(url, json={"contents": contents}, timeout=self.timeout)
+        except requests.exceptions.RequestException as e:
+            raise LLMBackendError(f"Network error calling Gemini API: {e}")
+        if resp.status_code != 200:
+            raise LLMBackendError(f"Gemini API returned HTTP {resp.status_code}: {resp.text[:300]}")
+        try:
+            data = resp.json()
+            parts = data["candidates"][0]["content"]["parts"]
+            text_parts = [p["text"] for p in parts if "text" in p]
+        except (ValueError, KeyError, IndexError) as e:
+            raise LLMBackendError(f"Malformed Gemini API response: {e}")
+        if not text_parts:
+            raise LLMBackendError(f"Gemini API response had no text content: {resp.text[:300]}")
+        return "\n".join(text_parts)
+
+
+# Built once at import time from the resolved env config. Only ever
+# actually called if ENV_LLM_API_KEY is truthy - see ask() below.
+llm_backend = RealLLMBackend(
+    provider=ENV_LLM_PROVIDER,
+    api_key=ENV_LLM_API_KEY or "",
+    model=ENV_LLM_MODEL,
+    max_tokens=ENV_LLM_MAX_TOKENS,
+    timeout=ENV_LLM_API_TIMEOUT,
+    base_url=ENV_LLM_BASE_URL,
+)
+
 # ---------- Skills ----------
 INSTRUCTIONS = """
 # Instructions for AI Agent
@@ -597,19 +779,55 @@ INSTRUCTIONS = """
 """
 
 def ask(query: str) -> Dict[str, Any]:
+    """
+    Stateless when MCPV2_LLM_MODE=0 or there's no session (unchanged).
+
+    When LLM mode is on and a session exists, this maintains a growing
+    per-session message history and:
+      - if a real LLM API key is configured (ENV_LLM_API_KEY), sends the
+        FULL history to that real provider every call and returns its
+        real response - genuine model output, genuine context, since the
+        whole history goes over the wire every time (these APIs are
+        stateless server-side).
+      - if no key is configured, falls back to the EXACT original
+        deterministic stub wording ("First question: ...", "Previously
+        you asked ...") so existing behavior/tests are unaffected when
+        nobody has opted into real LLM calls, and so a peer never
+        silently pretends to be a real model when it isn't configured
+        to call one.
+    Errors calling a real backend surface as a normal tool error
+    (handled by the caller via the exception it raises) rather than
+    silently falling back to the stub - a real-mode failure should be
+    visible, not quietly masked.
+    """
     session_id = current_session_id_var.get()
-    if ENV_LLM_MODE and session_id:
-        if session_id not in llm_sessions:
-            llm_sessions[session_id] = {'history': [], 'created': time.time()}
-        session = llm_sessions[session_id]
-        session['history'].append(query)
-        if len(session['history']) == 1:
-            return {"answer": f"First question: '{query}'. I'll remember this conversation.", "session": session_id}
-        else:
-            prev = session['history'][-2]
-            return {"answer": f"Previously you asked '{prev}'. Now you ask '{query}'. I'm maintaining context.", "session": session_id}
-    else:
+    if not (ENV_LLM_MODE and session_id):
         return {"message": f"Generic response to: {query}"}
+
+    if session_id not in llm_sessions:
+        llm_sessions[session_id] = {'history': [], 'created': time.time()}
+    session = llm_sessions[session_id]
+    session['history'].append({"role": "user", "content": query})
+    # Cap growth so a very long-lived session doesn't accumulate an
+    # unbounded (and, against a real API, unboundedly expensive) history.
+    if len(session['history']) > ENV_LLM_MAX_HISTORY_MESSAGES:
+        session['history'] = session['history'][-ENV_LLM_MAX_HISTORY_MESSAGES:]
+
+    if ENV_LLM_API_KEY:
+        answer = llm_backend.complete(session['history'])  # raises LLMBackendError on failure - not caught here on purpose
+        session['history'].append({"role": "assistant", "content": answer})
+        return {"answer": answer, "session": session_id, "provider": ENV_LLM_PROVIDER, "real_llm": True}
+
+    # No key configured: exact original stub behavior, preserved verbatim.
+    prior_user_turns = [m for m in session['history'][:-1] if m["role"] == "user"]
+    if not prior_user_turns:
+        answer = f"First question: '{query}'. I'll remember this conversation."
+    else:
+        prev = prior_user_turns[-1]["content"]
+        answer = f"Previously you asked '{prev}'. Now you ask '{query}'. I'm maintaining context."
+    session['history'].append({"role": "assistant", "content": answer})
+    return {"answer": answer, "session": session_id, "real_llm": False,
+            "note": "MCPV2_LLM_API_KEY not set - using a deterministic stub, not a real model"}
 
 def _safe_path(filename: str) -> Optional[str]:
     """Join filename against the (absolute) file store, refusing traversal."""
@@ -739,7 +957,12 @@ def create_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.set_peer_id(public_ip or "unknown")
     registry.register(Skill(
-        name="ask", description="Ask a generic question; maintains context.",
+        name="ask", description=(
+            "Ask a question; maintains per-session context. Uses a real "
+            "LLM if MCPV2_LLM_API_KEY is configured server-side, "
+            "otherwise a deterministic stub - check /mcpv2/health's "
+            "real_llm_enabled field, or a response's own real_llm field, "
+            "to know which."),
         input_schema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
         handler=ask, version="1.0.0"
     ))
@@ -843,6 +1066,11 @@ def handle_tools_call(params: Dict, registry: ToolRegistry) -> Dict:
     try:
         result = registry.call(name, arguments)
         return {"content": [{"type": "text", "text": str(result)}]}
+    except LLMBackendError as e:
+        # A real-LLM call failure is a tool-execution error, not a
+        # generic internal server error - and it must be VISIBLE, never
+        # silently swallowed or masked by falling back to the stub.
+        raise ValueError(f"LLM backend error: {str(e)}")
     except ValueError as e:
         raise ValueError(f"Tool error: {str(e)}")
     except PermissionError as e:
@@ -967,6 +1195,8 @@ async def health():
         "providers": [p.value for p in AIProvider],
         "rate_limit": ENV_RATE_LIMIT,
         "llm_mode": ENV_LLM_MODE,
+        "real_llm_enabled": bool(ENV_LLM_API_KEY),
+        "llm_provider": ENV_LLM_PROVIDER if ENV_LLM_API_KEY else None,
         "session_timeout": ENV_SESSION_TIMEOUT,
         "active_sessions": len(sessions),
         "file_store": ENV_FILE_STORE,
@@ -1031,12 +1261,25 @@ async def mcpv2_endpoint(request: Request, sessionId: str = Header(...)):
     tasks = [process_slot_async(item, registry, sessionId) for item in body]
     responses = await asyncio.gather(*tasks)
     for req, resp in zip(body, responses):
-        await audit_logger.log({
+        skill_name = req.get("params", {}).get("name") if req.get("method") == "tools/call" else None
+        audit_entry = {
             "sessionId": sessionId,
             "method": req.get("method"),
-            "skill": req.get("params", {}).get("name") if req.get("method") == "tools/call" else None,
+            "skill": skill_name,
             "status": "success" if not resp.error else "error",
-        })
+        }
+        # Real-LLM observability: a peer now potentially calls a paid
+        # external API on every `ask` - the audit trail should say so,
+        # and which provider, so operators can actually see real-LLM
+        # usage/cost/failure patterns rather than it being invisible.
+        if skill_name == "ask" and resp.result:
+            content = resp.result.get("content") if isinstance(resp.result, dict) else None
+            if content and isinstance(content, list) and content:
+                text = content[0].get("text", "")
+                audit_entry["real_llm"] = "'real_llm': True" in text
+                if audit_entry["real_llm"]:
+                    audit_entry["llm_provider"] = ENV_LLM_PROVIDER
+        await audit_logger.log(audit_entry)
     return JSONResponse(content=[r.model_dump(exclude_none=True) for r in responses])
 
 @app.post("/mcpv2/ai/{provider}", dependencies=[Depends(validate_session)])
